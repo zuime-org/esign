@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>签章 Seal & Sign</title>
+<script src="vendor/pdf.min.js"></script>
+<script src="vendor/pdf-lib.min.js"></script>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{margin:0;font-family:-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;background:#f6f6f4;color:#1a1a1a;padding-bottom:76px}
+header{padding:18px 16px 8px}h1{margin:0;font-size:26px}h1 span{color:#c0392b}
+.sub{color:#777;font-size:13px;margin-top:4px}
+main{padding:8px 16px}.card{background:#fff;border:1px solid #e6e2dc;border-radius:14px;padding:16px;margin:12px 0}
+button{background:#1a1a1a;color:#fff;border:0;border-radius:10px;padding:11px 16px;font-size:15px}
+button.red{background:#c0392b}button.ghost{background:#fff;color:#1a1a1a;border:1px solid #ccc}
+button:active{opacity:.75}.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0}
+label{font-size:13px;color:#555}input[type=range]{flex:1}
+nav{position:fixed;left:0;right:0;bottom:0;background:#fff;border-top:1px solid #e6e2dc;display:flex;padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;background:none;color:#888;border-radius:0;padding:12px 0 10px;font-size:13px}
+nav button.on{color:#c0392b;font-weight:700}
+.page{display:none}.page.on{display:block}
+canvas.pad{width:100%;height:220px;background:#fff;border:1.5px dashed #bbb;border-radius:12px;touch-action:none}
+canvas.pad.tall{height:320px}
+#sealPrev{max-width:100%;background:repeating-conic-gradient(#eee 0 25%,#fff 0 50%) 0 0/20px 20px;border-radius:12px}
+.assets{display:flex;gap:10px;flex-wrap:wrap}
+.asset{border:2px solid #e6e2dc;border-radius:12px;padding:6px;background:repeating-conic-gradient(#f0f0f0 0 25%,#fff 0 50%) 0 0/16px 16px;cursor:pointer;text-align:center;font-size:11px;color:#666}
+.asset.sel{border-color:#c0392b}.asset img{width:84px;height:84px;object-fit:contain;display:block}
+.stage{position:relative;background:#ddd;border-radius:12px;overflow:hidden;touch-action:none}
+.stage img.base,.stage canvas.base{width:100%;display:block}
+.stamp{position:absolute;cursor:move;touch-action:none;user-select:none}
+.stamp img{width:100%;display:block;pointer-events:none}
+.stamp.sel{outline:2px dashed #c0392b;outline-offset:2px}
+.note{font-size:12px;color:#999;line-height:1.6}
+#toast{position:fixed;left:50%;bottom:96px;transform:translateX(-50%);background:#1a1a1a;color:#fff;padding:10px 18px;border-radius:99px;font-size:14px;display:none;z-index:9}
+select,input[type=color]{padding:8px;border:1px solid #ccc;border-radius:8px;background:#fff}
+</style></head><body>
+<header><h1>签章 <span>Seal & Sign</span></h1><div class="sub">公章抠图 · 图片/PDF盖章 · 手写签名 · 离线本地处理</div></header>
+<main>
+<!-- 素材 -->
+<section class="page on" id="p-assets">
+ <div class="card"><b>我的签章素材</b>
+  <div class="assets" id="assetList" style="margin-top:12px"></div>
+  <p class="note" id="assetEmpty">还没有素材。先去「做公章」或「手写」做一个，保存后在这里选用。</p>
+ </div>
+ <div class="card"><b>说明</b><p class="note">本应用生成的是视觉印章/签名图片，不构成经 CA 认证的法定电子签名。仅可使用本人或经授权的印章，严禁伪造政府、公证或第三方印章。所有文件只在本机处理，不上传。</p></div>
+</section>
+<!-- 做公章 -->
+<section class="page" id="p-seal">
+ <div class="card"><b>公章照片 → 透明电子章</b>
+  <p class="note">拍/选一张白纸上的公章照片，自动去除白底、保留红印并裁边。</p>
+  <div class="row"><button class="red" onclick="document.getElementById('sealFile').click()">选择公章照片</button>
+  <input type="file" id="sealFile" accept="image/*" hidden></div>
+  <canvas id="sealPrev" width="600" height="400" style="width:100%"></canvas>
+  <div class="row"><label>去底强度</label><input type="range" id="thr" min="120" max="245" value="205" oninput="processSeal()"></div>
+  <div class="row"><label>红印增强</label><input type="range" id="boost" min="100" max="220" value="140" oninput="processSeal()"></div>
+  <div class="row"><button onclick="saveSeal()">保存为素材</button>
+  <button class="ghost" onclick="downloadSeal()">导出透明PNG</button></div>
+ </div>
+</section>
+<!-- 手写 -->
+<section class="page" id="p-write">
+ <div class="card"><b>手写签名 / 手写内容</b>
+  <div class="row"><label>类型</label><select id="writeKind"><option value="签名">签名</option><option value="手写">手写内容</option></select>
+  <label>颜色</label><input type="color" id="penColor" value="#1a1a2e">
+  <label>粗细</label><input type="range" id="penWidth" min="2" max="14" value="5" style="flex:0 0 90px"></div>
+  <canvas class="pad tall" id="pad"></canvas>
+  <div class="row"><button class="ghost" onclick="undoPad()">撤销</button>
+  <button class="ghost" onclick="clearPad()">清空</button>
+  <button class="red" onclick="savePad()">保存为素材</button></div>
+ </div>
+</section>
+<!-- 盖章 -->
+<section class="page" id="p-stamp">
+ <div class="card"><b>给图片 / PDF 盖章</b>
+  <div class="row"><button class="red" onclick="document.getElementById('docFile').click()">选择图片或PDF</button>
+  <input type="file" id="docFile" accept="image/*,application/pdf" hidden>
+  <span class="note" id="docName"></span></div>
+  <div class="row" id="pdfNav" style="display:none"><button class="ghost" onclick="pdfPage(-1)">上一页</button>
+  <span id="pdfInfo" class="note"></span><button class="ghost" onclick="pdfPage(1)">下一页</button></div>
+  <div class="stage" id="stage"><p class="note" style="padding:28px;text-align:center">先选文件，再点下方素材盖上去，可拖动</p></div>
+  <div class="row"><label>选中章大小</label><input type="range" id="stampSize" min="40" max="420" value="150" oninput="resizeStamp()">
+  <label>透明度</label><input type="range" id="stampOp" min="30" max="100" value="92" oninput="opacityStamp()"></div>
+  <div class="row"><button class="ghost" onclick="rotateStamp()">旋转15°</button>
+  <button class="ghost" onclick="delStamp()">删除选中</button>
+  <button class="red" onclick="exportDoc()">导出盖章文件</button></div>
+  <b style="font-size:14px">点素材盖章</b>
+  <div class="assets" id="stampAssets" style="margin-top:10px"></div>
+ </div>
+</section>
+</main>
+<nav>
+ <button class="on" data-p="p-assets">素材</button><button data-p="p-seal">做公章</button>
+ <button data-p="p-write">手写</button><button data-p="p-stamp">盖章</button>
+</nav>
+<div id="toast"></div>
+<script>
+"use strict";
+const $=id=>document.getElementById(id);
+function toast(m){const t=$("toast");t.textContent=m;t.style.display="block";setTimeout(()=>t.style.display="none",2200)}
+document.querySelectorAll("nav button").forEach(b=>b.onclick=()=>{
+ document.querySelectorAll("nav button").forEach(x=>x.classList.remove("on"));b.classList.add("on");
+ document.querySelectorAll(".page").forEach(x=>x.classList.remove("on"));$(b.dataset.p).classList.add("on");
+ if(b.dataset.p==="p-write")initPad(); renderAssets();});
+/* ---------- 素材库 ---------- */
+let assets=[];try{assets=JSON.parse(localStorage.getItem("esign_assets")||"[]")}catch(e){}
+function persist(){try{localStorage.setItem("esign_assets",JSON.stringify(assets))}catch(e){toast("素材太大，存储空间不足")}}
+function addAsset(kind,dataUrl){assets.unshift({id:Date.now(),kind,dataUrl});persist();renderAssets();toast("已保存到素材")}
+function delAsset(id){assets=assets.filter(a=>a.id!==id);persist();renderAssets()}
+function renderAssets(){
+ const html=assets.map(a=>`<div class="asset"><img src="${a.dataUrl}"><div>${a.kind}</div>
+  <div onclick="delAsset(${a.id})" style="color:#c0392b;padding:2px">删除</div></div>`).join("");
+ $("assetList").innerHTML=html;$("assetEmpty").style.display=assets.length?"none":"block";
+ $("stampAssets").innerHTML=assets.map(a=>`<div class="asset" onclick="placeStamp(${a.id})"><img src="${a.dataUrl}"><div>${a.kind}</div></div>`).join("")
+  ||'<p class="note">暂无素材，先做公章或手写签名</p>';
+}
+/* ---------- 公章抠图 ---------- */
+let sealImg=null;
+$("sealFile").onchange=e=>{const f=e.target.files[0];if(!f)return;
+ const img=new Image();img.onload=()=>{sealImg=img;processSeal()};img.src=URL.createObjectURL(f)};
+function processSeal(){if(!sealImg)return;
+ const max=900,sc=Math.min(1,max/Math.max(sealImg.width,sealImg.height));
+ const w=Math.round(sealImg.width*sc),h=Math.round(sealImg.height*sc);
+ const c=document.createElement("canvas");c.width=w;c.height=h;
+ const x=c.getContext("2d");x.drawImage(sealImg,0,0,w,h);
+ const d=x.getImageData(0,0,w,h),px=d.data,thr=+$("thr").value,boost=+$("boost").value/100;
+ let minX=w,minY=h,maxX=0,maxY=0;
+ for(let i=0;i<px.length;i+=4){let r=px[i],g=px[i+1],b=px[i+2];
+  const lum=0.299*r+0.587*g+0.114*b, redness=r-Math.max(g,b);
+  // 白/浅灰底 -> 透明；红印保留并增强；深色笔画保留
+  let a;
+  if(redness>28&&r>90){a=Math.min(255,(redness-10)*4);r=Math.min(255,r*boost);g*=0.55;b*=0.55}
+  else if(lum<thr-70){a=255}
+  else{a=Math.max(0,Math.min(255,(thr-lum)*3))}
+  px[i]=r;px[i+1]=g;px[i+2]=b;px[i+3]=a;
+  if(a>24){const p=i/4,xx=p%w,yy=(p/w)|0;if(xx<minX)minX=xx;if(xx>maxX)maxX=xx;if(yy<minY)minY=yy;if(yy>maxY)maxY=yy}}
+ x.putImageData(d,0,0);
+ const pad=12;minX=Math.max(0,minX-pad);minY=Math.max(0,minY-pad);
+ maxX=Math.min(w-1,maxX+pad);maxY=Math.min(h-1,maxY+pad);
+ const out=$("sealPrev");out.width=Math.max(1,maxX-minX);out.height=Math.max(1,maxY-minY);
+ out.getContext("2d").drawImage(c,minX,minY,out.width,out.height,0,0,out.width,out.height);}
+function saveSeal(){if(!sealImg)return toast("先选公章照片");addAsset("公章",$("sealPrev").toDataURL("image/png"))}
+function downloadSeal(){if(!sealImg)return toast("先选公章照片");saveDataUrl($("sealPrev").toDataURL("image/png"),"seal.png")}
+/* ---------- 手写 ---------- */
+let padReady=false,strokes=[],cur=null;
+function initPad(){const c=$("pad");const r=c.getBoundingClientRect();
+ const dpr=window.devicePixelRatio||1;
+ if(c.width!==Math.round(r.width*dpr)){c.width=r.width*dpr;c.height=r.height*dpr;redrawPad()}
+ if(padReady)return;padReady=true;
+ const pos=e=>{const b=c.getBoundingClientRect();return{x:(e.clientX-b.left)*c.width/b.width,y:(e.clientY-b.top)*c.height/b.height}};
+ c.addEventListener("pointerdown",e=>{c.setPointerCapture(e.pointerId);
+  cur={color:$("penColor").value,width:+$("penWidth").value*(window.devicePixelRatio||1),pts:[pos(e)]};strokes.push(cur)});
+ c.addEventListener("pointermove",e=>{if(!cur)return;cur.pts.push(pos(e));redrawPad()});
+ const end=()=>cur=null;c.addEventListener("pointerup",end);c.addEventListener("pointercancel",end);}
+function redrawPad(){const c=$("pad"),x=c.getContext("2d");x.clearRect(0,0,c.width,c.height);
+ x.lineCap="round";x.lineJoin="round";
+ for(const s of strokes){x.strokeStyle=s.color;x.lineWidth=s.width;x.beginPath();
+  s.pts.forEach((p,i)=>i?x.lineTo(p.x,p.y):x.moveTo(p.x,p.y));x.stroke()}}
+function undoPad(){strokes.pop();redrawPad()}
+function clearPad(){strokes=[];redrawPad()}
+function savePad(){if(!strokes.length)return toast("先写点什么");
+ const c=$("pad");let minX=1e9,minY=1e9,maxX=0,maxY=0;
+ strokes.forEach(s=>s.pts.forEach(p=>{minX=Math.min(minX,p.x);minY=Math.min(minY,p.y);maxX=Math.max(maxX,p.x);maxY=Math.max(maxY,p.y)}));
+ const pad=24;minX=Math.max(0,minX-pad);minY=Math.max(0,minY-pad);maxX=Math.min(c.width,maxX+pad);maxY=Math.min(c.height,maxY+pad);
+ const out=document.createElement("canvas");out.width=maxX-minX;out.height=maxY-minY;
+ out.getContext("2d").drawImage(c,minX,minY,out.width,out.height,0,0,out.width,out.height);
+ addAsset($("writeKind").value,out.toDataURL("image/png"))}
+/* ---------- 盖章 ---------- */
+let docType=null,docImg=null,pdfDoc=null,pdfBytes=null,curPage=1,placements=[],selEl=null;
+if(window.pdfjsLib)pdfjsLib.GlobalWorkerOptions.workerSrc="vendor/pdf.worker.min.js";
+$("docFile").onchange=async e=>{const f=e.target.files[0];if(!f)return;$("docName").textContent=f.name;placements=[];
+ if(f.type==="application/pdf"){docType="pdf";pdfBytes=await f.arrayBuffer();
+  pdfDoc=await pdfjsLib.getDocument({data:pdfBytes.slice(0)}).promise;curPage=1;
+  $("pdfNav").style.display="flex";await renderPdfPage()}
+ else{docType="image";$("pdfNav").style.display="none";
+  const img=new Image();img.onload=()=>{docImg=img;
+   $("stage").innerHTML=`<img class="base" src="${img.src}">`};img.src=URL.createObjectURL(f)}};
+async function renderPdfPage(){const page=await pdfDoc.getPage(curPage);
+ const vp=page.getViewport({scale:2});const c=document.createElement("canvas");
+ c.width=vp.width;c.height=vp.height;c.className="base";
+ await page.render({canvasContext:c.getContext("2d"),viewport:vp}).promise;
+ $("stage").innerHTML="";$("stage").appendChild(c);
+ $("pdfInfo").textContent=`第 ${curPage} / ${pdfDoc.numPages} 页`;
+ placements.filter(p=>p.page===curPage).forEach(p=>mountStamp(p));}
+function pdfPage(d){if(!pdfDoc)return;const n=curPage+d;
+ if(n<1||n>pdfDoc.numPages)return;curPage=n;renderPdfPage()}
+function placeStamp(id){if(!docType)return toast("先选图片或PDF");
+ const a=assets.find(x=>x.id===id);if(!a)return;
+ const p={id:Date.now(),assetId:id,dataUrl:a.dataUrl,page:curPage||1,
+  xPct:38,yPct:62,wPx:+$("stampSize").value,op:+$("stampOp").value/100,rot:0};
+ placements.push(p);mountStamp(p);toast("已盖上，拖动调整位置")}
+function mountStamp(p){const st=$("stage");const el=document.createElement("div");
+ el.className="stamp";el.dataset.pid=p.id;
+ el.innerHTML=`<img src="${p.dataUrl}">`;
+ const apply=()=>{el.style.left=p.xPct+"%";el.style.top=p.yPct+"%";
+  el.style.width=p.wPx+"px";el.style.opacity=p.op;el.style.transform=`rotate(${p.rot}deg)`};
+ apply();st.appendChild(el);selectStamp(el,p);
+ el.addEventListener("pointerdown",e=>{e.preventDefault();el.setPointerCapture(e.pointerId);selectStamp(el,p);
+  const sr=st.getBoundingClientRect(),sx=e.clientX,sy=e.clientY,ox=p.xPct,oy=p.yPct;
+  const mv=ev=>{p.xPct=Math.max(0,Math.min(96,ox+(ev.clientX-sx)/sr.width*100));
+   p.yPct=Math.max(0,Math.min(96,oy+(ev.clientY-sy)/sr.height*100));apply()};
+  const up=()=>{el.removeEventListener("pointermove",mv);el.removeEventListener("pointerup",up)};
+  el.addEventListener("pointermove",mv);el.addEventListener("pointerup",up)});}
+function curPlacement(){return selEl?placements.find(p=>p.id==selEl.dataset.pid):null}
+function selectStamp(el,p){document.querySelectorAll(".stamp").forEach(x=>x.classList.remove("sel"));
+ el.classList.add("sel");selEl=el;$("stampSize").value=p.wPx;$("stampOp").value=p.op*100}
+function refreshSel(){const p=curPlacement();if(!p||!selEl)return;
+ selEl.style.width=p.wPx+"px";selEl.style.opacity=p.op;selEl.style.transform=`rotate(${p.rot}deg)`}
+function resizeStamp(){const p=curPlacement();if(p){p.wPx=+$("stampSize").value;refreshSel()}}
+function opacityStamp(){const p=curPlacement();if(p){p.op=+$("stampOp").value/100;refreshSel()}}
+function rotateStamp(){const p=curPlacement();if(p){p.rot=(p.rot+15)%360;refreshSel()}}
+function delStamp(){const p=curPlacement();if(!p)return;
+ placements=placements.filter(x=>x!==p);selEl.remove();selEl=null}
+async function exportDoc(){if(!docType)return toast("先选文件");
+ if(!placements.length)return toast("先盖个章");
+ const st=$("stage"),sr=st.getBoundingClientRect();
+ try{
+  if(docType==="image"){const c=document.createElement("canvas");
+   c.width=docImg.naturalWidth;c.height=docImg.naturalHeight;
+   const x=c.getContext("2d");x.drawImage(docImg,0,0);
+   for(const p of placements)await drawStamp(x,p,c.width,c.height,sr);
+   saveDataUrl(c.toDataURL("image/png"),"stamped.png")}
+  else{const {PDFDocument,degrees}=PDFLib;
+   const doc=await PDFDocument.load(pdfBytes.slice(0));
+   const cache={};
+   for(const p of placements){const page=doc.getPage(p.page-1);
+    const {width:W,height:H}=page.getSize();
+    if(!cache[p.assetId])cache[p.assetId]=await doc.embedPng(p.dataUrl);
+    const im=cache[p.assetId];
+    const w=p.wPx/sr.width*W,h=w*im.height/im.width;
+    const x=p.xPct/100*W,y=H-p.yPct/100*H-h;
+    page.drawImage(im,{x,y,width:w,height:h,opacity:p.op,rotate:degrees(-p.rot)})}
+   const bytes=await doc.save();
+   saveBlob(new Blob([bytes],{type:"application/pdf"}),"stamped.pdf")}
+  toast("已导出")}catch(err){toast("导出失败："+err.message)}}
+function drawStamp(x,p,W,H,sr){return new Promise(res=>{const img=new Image();
+ img.onload=()=>{const w=p.wPx/sr.width*W,h=w*img.height/img.width;
+  x.save();x.globalAlpha=p.op;
+  x.translate(p.xPct/100*W+w/2,p.yPct/100*H+h/2);x.rotate(p.rot*Math.PI/180);
+  x.drawImage(img,-w/2,-h/2,w,h);x.restore();res()};img.src=p.dataUrl})}
+/* ---------- 保存/分享 ---------- */
+async function saveBlob(blob,name){
+ const Cap=window.Capacitor&&Capacitor.Plugins;
+ if(Cap&&Cap.Filesystem&&Cap.Share){
+  const b64=await new Promise(r=>{const fr=new FileReader();
+   fr.onload=()=>r(fr.result.split(",")[1]);fr.readAsDataURL(blob)});
+  const w=await Cap.Filesystem.writeFile({path:name,data:b64,directory:"CACHE"});
+  await Cap.Share.share({title:name,url:w.uri});return}
+ const a=document.createElement("a");a.href=URL.createObjectURL(blob);a.download=name;a.click()}
+function saveDataUrl(url,name){fetch(url).then(r=>r.blob()).then(b=>saveBlob(b,name))}
+renderAssets();
+</script></body></html>
