@@ -105,6 +105,16 @@ jobs:
       - name: Sync web assets
         run: npx cap sync android
 
+      # App icon: resources/icon.png.b64 is the 1024px source icon
+      # (base64 text because the GitHub connector cannot push PNGs).
+      # Decode and generate all Android mipmap/adaptive sizes.
+      - name: Generate app icons
+        run: |
+          if [ -f resources/icon.png.b64 ]; then
+            python3 -c "import base64,pathlib; pathlib.Path('resources/icon.png').write_bytes(base64.b64decode(pathlib.Path('resources/icon.png.b64').read_text()))"
+            npx --yes @capacitor/assets@3.0.5 generate --android
+          fi
+
       - name: Add Play Billing permission (if IAP plugin used)
         run: |
           if [ -d node_modules/@capgo/native-purchases ]; then
