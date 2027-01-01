@@ -129,7 +129,11 @@ jobs:
       - name: Archive signed (cloud automatic signing)
         if: env.APP_STORE_CONNECT_API_KEY != ''
         run: |
-          xcodebuild             -workspace ios/App/App.xcworkspace             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             -allowProvisioningUpdates             -authenticationKeyPath "$ASC_KEY_PATH"             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID"             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"             DEVELOPMENT_TEAM="$APPLE_TEAM_ID"             CODE_SIGN_STYLE=Automatic             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"             archive
+          ls -la ios/App
+          if [ -d ios/App/App.xcworkspace ]; then PROJ="-workspace ios/App/App.xcworkspace"; else PROJ="-project ios/App/App.xcodeproj"; fi
+          echo "Using $PROJ"
+          set -o pipefail
+          xcodebuild $PROJ             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             -allowProvisioningUpdates             -authenticationKeyPath "$ASC_KEY_PATH"             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID"             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"             DEVELOPMENT_TEAM="$APPLE_TEAM_ID"             CODE_SIGN_STYLE=Automatic             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"             archive 2>&1 | tee /tmp/archive.log || { grep -iE "error:|failed|provisioning|signing" /tmp/archive.log | head -50; exit 1; }
 
       - name: Export signed IPA
         if: env.APP_STORE_CONNECT_API_KEY != ''
@@ -162,7 +166,11 @@ jobs:
       - name: Archive unsigned (fallback, no ASC secrets)
         if: env.APP_STORE_CONNECT_API_KEY == ''
         run: |
-          xcodebuild             -workspace ios/App/App.xcworkspace             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             archive
+          ls -la ios/App
+          if [ -d ios/App/App.xcworkspace ]; then PROJ="-workspace ios/App/App.xcworkspace"; else PROJ="-project ios/App/App.xcodeproj"; fi
+          echo "Using $PROJ"
+          set -o pipefail
+          xcodebuild $PROJ             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             archive
           mkdir -p dist
           ditto -c -k --keepParent             "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-ios-unsigned.zip"
           ls -lh dist
