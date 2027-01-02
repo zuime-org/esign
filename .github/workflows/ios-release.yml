@@ -20,10 +20,17 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ios-release
+  cancel-in-progress: false
+
 jobs:
   ios:
     name: iOS signed IPA + TestFlight (unsigned fallback)
+    # Intel macOS pool is far less prone to the ~15 min queue-drop
+    # seen on the arm64 `macos-latest` pool in late 2026.
     runs-on: macos-26-intel
+    timeout-minutes: 60
     env:
       APP_SLUG: esign
       APP_STORE_CONNECT_API_KEY: ${{ secrets.APP_STORE_CONNECT_API_KEY }}
@@ -37,6 +44,12 @@ jobs:
         with:
           node-version: 24
           cache: npm
+
+      - name: Runner info
+        run: |
+          sw_vers
+          xcodebuild -version
+          node -v
 
       - name: Install dependencies
         run: npm ci
@@ -71,14 +84,38 @@ jobs:
       - name: Sync web assets
         run: npx cap sync ios
 
-      # App icon: resources/icon.png.b64 is the 1024px source icon
-      # (base64 text because the GitHub connector cannot push PNGs).
-      # Decode and generate the iOS AppIcon set.
       - name: Generate app icons
         run: |
           if [ -f resources/icon.png.b64 ]; then
             python3 -c "import base64,pathlib; pathlib.Path('resources/icon.png').write_bytes(base64.b64decode(pathlib.Path('resources/icon.png.b64').read_text()))"
             npx --yes @capacitor/assets@3.0.5 generate --ios
+          fi
+
+      # App Store Connect asks for an export-compliance declaration on
+      # every uploaded IPA, otherwise TestFlight shows "Missing Export
+      # Compliance Documentation" and blocks distribution. This app uses
+      # only exempt (standard HTTPS/TLS via WKWebView) encryption, so
+      # declaring ITSAppUsesNonExemptEncryption=NO lets ASC mark every
+      # build compliant automatically — no manual questionnaire or
+      # .pdf export-compliance certificate needed per upload.
+      - name: Declare export compliance (exempt encryption)
+        run: |
+          PLIST="ios/App/App/Info.plist"
+          /usr/libexec/PlistBuddy -c "Add :ITSAppUsesNonExemptEncryption bool false" "$PLIST" 2>/dev/null || \
+          /usr/libexec/PlistBuddy -c "Set :ITSAppUsesNonExemptEncryption false" "$PLIST"
+          echo "ITSAppUsesNonExemptEncryption = $(/usr/libexec/PlistBuddy -c 'Print :ITSAppUsesNonExemptEncryption' "$PLIST")"
+
+      # Capacitor 7+ dropped CocoaPods/xcworkspace and uses App.xcodeproj
+      # + Swift Package Manager (ios/App/CapApp-SPM/Package.swift).
+      - name: Detect Xcode project
+        run: |
+          if [ -d ios/App/App.xcworkspace ]; then
+            echo "XCODE_PROJ=-workspace ios/App/App.xcworkspace" >> "$GITHUB_ENV"
+          elif [ -d ios/App/App.xcodeproj ]; then
+            echo "XCODE_PROJ=-project ios/App/App.xcodeproj" >> "$GITHUB_ENV"
+          else
+            echo "::error::Neither ios/App/App.xcworkspace nor ios/App/App.xcodeproj found under ios/App"
+            exit 1
           fi
 
       - name: Verify native ASR plugin registered (iOS, if used)
@@ -105,19 +142,98 @@ jobs:
             grep -i photolibrary ios/App/CapApp-SPM/Package.swift
           fi
 
+      - name: Verify IAP plugin registered (iOS, if used)
+        run: |
+          if [ -d node_modules/@capgo/native-purchases ]; then
+            grep -qi "NativePurchases" ios/App/CapApp-SPM/Package.swift || \
+            grep -qi "NativePurchases" ios/App/Podfile || \
+            { echo "::error::@capgo/native-purchases not registered in iOS native project"; exit 1; }
+          fi
+
       - name: Prepare App Store Connect API key
         if: env.APP_STORE_CONNECT_API_KEY != ''
         run: |
-          mkdir -p ~/private_keys
-          KEY_PATH="$HOME/private_keys/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
+          # xcodebuild / altool look for the key at
+          # ~/.appstoreconnect/private_keys/AuthKey_<KEY_ID>.p8
+          KEY_DIR="$HOME/.appstoreconnect/private_keys"
+          mkdir -p "$KEY_DIR"
+          KEY_PATH="$KEY_DIR/AuthKey_${APP_STORE_CONNECT_KEY_ID}.p8"
           if printf '%s' "$APP_STORE_CONNECT_API_KEY" | grep -q "BEGIN PRIVATE KEY"; then
             printf '%s\n' "$APP_STORE_CONNECT_API_KEY" > "$KEY_PATH"
           else
             printf '%s' "$APP_STORE_CONNECT_API_KEY" | base64 -d > "$KEY_PATH"
           fi
           chmod 600 "$KEY_PATH"
-          grep -q "BEGIN PRIVATE KEY" "$KEY_PATH" || { echo "ASC key secret is neither PEM nor base64 .p8"; exit 1; }
+          head -1 "$KEY_PATH" | grep -q 'BEGIN PRIVATE KEY' || { echo "::error::ASC key secret is neither PEM nor base64 .p8"; exit 1; }
+          tail -1 "$KEY_PATH" | grep -q 'END PRIVATE KEY'   || { echo "::error::ASC key is missing END PRIVATE KEY"; exit 1; }
           echo "ASC_KEY_PATH=$KEY_PATH" >> "$GITHUB_ENV"
+
+      # GitHub macOS runners are fresh VMs each run (empty keychain),
+      # but Apple links an API-created "Apple Development" certificate
+      # to the runner's machine fingerprint. After the first run, the
+      # next run finds that certificate on the account with no matching
+      # private key -> "Revoke certificate: Your account already has an
+      # Apple Development signing certificate for this machine".
+      # Revoke only stale API-created DEVELOPMENT certs before archiving
+      # so Xcode can issue a fresh cert+key pair. Never touches certs
+      # created manually in Apple Developer / on a real Mac.
+      - name: Revoke stale API-created Development certificates
+        if: env.APP_STORE_CONNECT_API_KEY != ''
+        run: |
+          python3 - <<'PY'
+          import base64, json, os, subprocess, sys, time, urllib.request, urllib.error
+
+          def b64u(b):
+              return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+          def der_len(buf, i):
+              first = buf[i]; i += 1
+              if first & 0x80:
+                  n = first & 0x7f
+                  return int.from_bytes(buf[i:i+n], "big"), i + n
+              return first, i
+
+          key_id = os.environ["APP_STORE_CONNECT_KEY_ID"]
+          issuer = os.environ["APP_STORE_CONNECT_ISSUER_ID"]
+          key_path = os.environ["ASC_KEY_PATH"]
+          now = int(time.time())
+          header = b64u(json.dumps({"alg": "ES256", "typ": "JWT", "kid": key_id}, separators=(",", ":")).encode())
+          payload = b64u(json.dumps({"iss": issuer, "iat": now, "exp": now + 1200, "aud": "appstoreconnect-v1"}, separators=(",", ":")).encode())
+          signing_input = f"{header}.{payload}".encode()
+          der = subprocess.check_output(["openssl", "dgst", "-sha256", "-sign", key_path], input=signing_input)
+          assert der[0] == 0x30, "unexpected DER"
+          _, p = der_len(der, 1)
+          assert der[p] == 0x02
+          rlen, p = der_len(der, p + 1)
+          r = der[p:p+rlen]; p += rlen
+          assert der[p] == 0x02
+          slen, p = der_len(der, p + 1)
+          s = der[p:p+slen]
+          raw = (r.lstrip(b"\x00") or b"\x00").rjust(32, b"\x00") + (s.lstrip(b"\x00") or b"\x00").rjust(32, b"\x00")
+          token = f"{header}.{payload}.{b64u(raw)}"
+
+          def api(path, method="GET"):
+              req = urllib.request.Request("https://api.appstoreconnect.apple.com" + path,
+                                           method=method, headers={"Authorization": "Bearer " + token})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as resp:
+                      body = resp.read()
+                      return json.loads(body) if body else None
+              except urllib.error.HTTPError as e:
+                  print(f"ASC API {method} {path} -> {e.code}: {e.read().decode('utf-8','replace')[:300]}")
+                  sys.exit(1)
+
+          data = api("/v1/certificates?filter[certificateType]=DEVELOPMENT&limit=200")
+          revoked = 0
+          for c in data.get("data", []):
+              a = c["attributes"]
+              name = a.get("name") or ""
+              if "Created via API" in name:
+                  print("Revoking stale API cert:", c["id"], name)
+                  api("/v1/certificates/" + c["id"], "DELETE")
+                  revoked += 1
+          print("Revoked", revoked, "stale API-created DEVELOPMENT certificate(s)")
+          PY
 
       # Cloud automatic signing: Xcode creates/downloads the
       # distribution certificate + provisioning profile via the
@@ -126,19 +242,73 @@ jobs:
       # Requires: ASC API key role App Manager or Admin, and an
       # app record with bundle id (caller package_name) already
       # created in App Store Connect (one-time, web UI).
+      # Xcode 26/27 SDK split SwiftUI into SwiftUICore.framework (iOS 26+ only).
+      # Capacitor 9's SwiftUI App entry (App.swift / CapacitorView) links it as a
+      # REQUIRED dylib, so dyld aborts at launch on iOS <= 17 with
+      # "Library not loaded: /System/Library/Frameworks/SwiftUICore.framework/SwiftUICore".
+      # Weak-linking makes dyld tolerate its absence on iOS 17 devices (e.g. iPhone 12 / 17.5.1).
+      - name: Weak-link SwiftUICore for iOS 17 compatibility
+        run: |
+          cat > "$RUNNER_TEMP/weak-framework.xcconfig" <<'XCCONFIG'
+          OTHER_LDFLAGS = $(inherited) -weak_framework SwiftUICore
+          XCCONFIG
+          echo "=== xcconfig ==="
+          cat "$RUNNER_TEMP/weak-framework.xcconfig"
+
       - name: Archive signed (cloud automatic signing)
         if: env.APP_STORE_CONNECT_API_KEY != ''
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
-          ls -la ios/App
-          if [ -d ios/App/App.xcworkspace ]; then PROJ="-workspace ios/App/App.xcworkspace"; else PROJ="-project ios/App/App.xcodeproj"; fi
-          echo "Using $PROJ"
-          set -o pipefail
-          xcodebuild $PROJ             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             -allowProvisioningUpdates             -authenticationKeyPath "$ASC_KEY_PATH"             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID"             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"             DEVELOPMENT_TEAM="$APPLE_TEAM_ID"             CODE_SIGN_STYLE=Automatic             CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER"             archive 2>&1 | tee /tmp/archive.log || { grep -iE "error:|failed|provisioning|signing" /tmp/archive.log | head -50; exit 1; }
+          set -euo pipefail
+          MARKETING_VERSION="${TAG#ios-v}"
+          if [ "$MARKETING_VERSION" = "$TAG" ]; then MARKETING_VERSION="1.0.0"; fi
+          echo "MARKETING_VERSION=$MARKETING_VERSION CURRENT_PROJECT_VERSION=$RUN_NUMBER"
+          ARCHIVE="build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"
+          # Cloud automatic signing can intermittently fail on a fresh
+          # GitHub runner with "Your account already has an Apple
+          # Development signing certificate for this machine, but its
+          # private key is not installed" (ASC-side certificate race).
+          # Retrying on another attempt/runner usually resolves it.
+          for attempt in 1 2 3; do
+            echo "::notice::Archive signed attempt $attempt/3"
+            rm -rf "$ARCHIVE"
+            if xcodebuild $XCODE_PROJ \
+                 -scheme App \
+                 -configuration Release \
+                 -sdk iphoneos \
+                 -destination "generic/platform=iOS" \
+                 -archivePath "$ARCHIVE" \
+                 -xcconfig "$RUNNER_TEMP/weak-framework.xcconfig" \
+                 -allowProvisioningUpdates \
+                 -authenticationKeyPath "$ASC_KEY_PATH" \
+                 -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+                 -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID" \
+                 DEVELOPMENT_TEAM="$APPLE_TEAM_ID" \
+                 CODE_SIGN_STYLE=Automatic \
+                 MARKETING_VERSION="$MARKETING_VERSION" \
+                 CURRENT_PROJECT_VERSION="$RUN_NUMBER" \
+                 archive 2>&1 | tee /tmp/archive.log; then
+              echo "::notice::Archive signed succeeded"
+              exit 0
+            fi
+            grep -iE "error:|failed|provisioning|signing|certificate" /tmp/archive.log | head -50 || true
+            [ "$attempt" -lt 3 ] && sleep 20
+          done
+          echo "::error::Archive signed failed after 3 attempts"
+          exit 1
 
+      # Export locally first (no `destination=upload`): on GitHub's
+      # macOS runners, -exportArchive with upload often hits
+      # "exportArchive The request timed out" (~60s) talking to Apple,
+      # which fails the whole job even though the signed archive is fine.
+      # Exporting locally is fast and always yields a real .ipa artifact.
       - name: Export signed IPA
         if: env.APP_STORE_CONNECT_API_KEY != ''
         run: |
-          cat > /tmp/ExportOptions.plist <<PLIST
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -148,36 +318,71 @@ jobs:
             <key>signingStyle</key><string>automatic</string>
             <key>uploadSymbols</key><true/>
             <key>stripSwiftSymbols</key><true/>
+            <key>manageAppVersionAndBuildNumber</key><false/>
           </dict>
           </plist>
           PLIST
-          xcodebuild -exportArchive             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             -exportPath build/export             -exportOptionsPlist /tmp/ExportOptions.plist             -allowProvisioningUpdates             -authenticationKeyPath "$ASC_KEY_PATH"             -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID"             -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
+          xcodebuild -exportArchive \
+            -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive" \
+            -exportPath build/export \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$ASC_KEY_PATH" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_ID" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
           mkdir -p dist
           cp build/export/*.ipa "dist/${APP_SLUG}-${GITHUB_REF_NAME}.ipa"
           ls -lh dist
 
-      - name: Upload to TestFlight
+      # Upload separately via altool with retries. Apple's upload endpoint
+      # can time out transiently; a failed upload must not lose the signed
+      # .ipa already produced above, so this step is best-effort.
+      - name: Upload to TestFlight (best effort, with retries)
         if: env.APP_STORE_CONNECT_API_KEY != ''
+        continue-on-error: true
+        timeout-minutes: 20
         run: |
-          xcrun altool --upload-app             -f "dist/${APP_SLUG}-${GITHUB_REF_NAME}.ipa"             --type ios             --apiKey "$APP_STORE_CONNECT_KEY_ID"             --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID"
+          set -uo pipefail
+          IPA="dist/${APP_SLUG}-${GITHUB_REF_NAME}.ipa"
+          for attempt in 1 2 3; do
+            echo "::notice::TestFlight upload attempt $attempt/3"
+            if xcrun altool --upload-app \
+                 -f "$IPA" \
+                 --type ios \
+                 --apiKey "$APP_STORE_CONNECT_KEY_ID" \
+                 --apiIssuer "$APP_STORE_CONNECT_ISSUER_ID" \
+                 --output-format json; then
+              echo "::notice::TestFlight upload succeeded"
+              exit 0
+            fi
+            grep -iE "error:|failed|provisioning|signing|certificate" /tmp/archive.log | head -50 || true
+            [ "$attempt" -lt 3 ] && sleep 20
+          done
+          echo "::warning::TestFlight upload failed after 3 attempts; signed .ipa is still uploaded as an artifact."
 
       # Fallback when ASC secrets are absent: unsigned archive,
       # proves Release config compiles. Not installable.
       - name: Archive unsigned (fallback, no ASC secrets)
         if: env.APP_STORE_CONNECT_API_KEY == ''
         run: |
-          ls -la ios/App
-          if [ -d ios/App/App.xcworkspace ]; then PROJ="-workspace ios/App/App.xcworkspace"; else PROJ="-project ios/App/App.xcodeproj"; fi
-          echo "Using $PROJ"
-          set -o pipefail
-          xcodebuild $PROJ             -scheme App             -configuration Release             -sdk iphoneos             -destination "generic/platform=iOS"             -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             CODE_SIGNING_ALLOWED=NO             CODE_SIGNING_REQUIRED=NO             archive
+          xcodebuild $XCODE_PROJ \
+            -scheme App \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination "generic/platform=iOS" \
+            -archivePath "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            archive
           mkdir -p dist
-          ditto -c -k --keepParent             "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive"             "dist/${APP_SLUG}-${GITHUB_REF_NAME}-ios-unsigned.zip"
+          ditto -c -k --keepParent \
+            "build/${APP_SLUG}-${GITHUB_REF_NAME}.xcarchive" \
+            "dist/${APP_SLUG}-${GITHUB_REF_NAME}-ios-unsigned.zip"
           ls -lh dist
 
       - name: Clean up API key
         if: always()
-        run: rm -f ~/private_keys/AuthKey_*.p8
+        run: rm -f ~/.appstoreconnect/private_keys/AuthKey_*.p8
 
       - name: Upload iOS artifacts
         uses: actions/upload-artifact@v4
@@ -198,16 +403,16 @@ jobs:
 
       - name: Create release with artifacts
         env:
-          APP_DISPLAY_NAME: eSign
+          APP_DISPLAY_NAME: Seal & Sign
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.tag || github.ref_name }}
         run: |
           ls -lh dist
+          # No --verify-tag: workflow_dispatch may run without a pre-existing tag.
           gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --title "$APP_DISPLAY_NAME $TAG" \
-            --notes "iOS IPA (TestFlight) when signing secrets are configured; unsigned fallback otherwise." \
-            --verify-tag || \
+            --notes "iOS IPA (TestFlight) when signing secrets are configured; unsigned fallback otherwise." || \
           gh release upload "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
 
 # ------------------------------------------------------------------
